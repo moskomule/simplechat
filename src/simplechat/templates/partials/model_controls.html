@@ -1,3 +1,6 @@
 {# Controls that depend on the model, returned when the settings change. #}
 {% include "partials/thinking_select.html" %}
-{% with oob = true %}{% include "partials/attach_button.html" %}{% endwith %}
+{% with oob = true %}
+{% include "partials/attach_button.html" %}
+{% include "partials/model_defaults.html" %}
+{% endwith %}

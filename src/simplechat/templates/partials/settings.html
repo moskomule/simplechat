@@ -15,15 +15,16 @@
     {% include "partials/thinking_select.html" %}
   </form>
   {# Saved only with the Save button; app.js tracks unsaved changes. #}
-  <details class="system-prompt">
+  <details class="panel system-prompt">
     <summary>System prompt<span class="unsaved-mark" hidden> (unsaved)</span></summary>
     <form class="system-prompt-form" id="system-prompt-form"
           hx-post="/c/{{ conversation.id }}/system-prompt" hx-swap="none">
       <textarea name="system_prompt" rows="5" aria-label="System prompt" placeholder="You are a helpful assistant.">{{ conversation.system_prompt }}</textarea>
-      <div class="system-prompt-actions">
+      <div class="panel-actions">
         <span class="save-status" role="status"></span>
         <button class="action primary" type="submit" disabled>Save</button>
       </div>
     </form>
   </details>
+  {% include "partials/parameters.html" %}
 </div>

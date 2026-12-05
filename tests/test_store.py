@@ -103,6 +103,19 @@ def test_store_recent_orders_by_update() -> None:
     assert store.recent() == [second]
 
 
+def test_new_chats_copy_the_last_saved_parameters() -> None:
+    store = Store()
+    first = store.create("m")
+    assert first.parameters == {}
+    store.save_parameters(first, {"temperature": 0.3})
+    second = store.create("m")
+    assert second.parameters == {"temperature": 0.3}
+    # A copy: changing one chat's parameters in place leaves the others alone.
+    second.parameters["top_k"] = 20
+    assert first.parameters == {"temperature": 0.3}
+    assert store.create("m").parameters == {"temperature": 0.3}
+
+
 def test_image_bytes_counts_shared_images_once() -> None:
     store = Store()
     conversation = store.create("m")

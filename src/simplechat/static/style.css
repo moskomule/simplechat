@@ -44,6 +44,7 @@ body {
 }
 
 button,
+input,
 select,
 textarea {
   color: inherit;
@@ -192,14 +193,15 @@ button:disabled {
   background: var(--bg);
 }
 
-.system-prompt summary {
+/* Collapsible panels in the top bar: the system prompt and the parameters. */
+.panel summary {
   padding: 8px;
   color: var(--muted);
   cursor: pointer;
   font-size: 14px;
 }
 
-.system-prompt[open] {
+.panel[open] {
   flex-basis: 100%;
 }
 
@@ -223,7 +225,7 @@ button:disabled {
   color: var(--accent);
 }
 
-.system-prompt-actions {
+.panel-actions {
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -231,12 +233,49 @@ button:disabled {
   margin-top: 8px;
 }
 
-.system-prompt-actions .action {
+.panel-actions .action {
   min-width: 72px;
   min-height: 40px;
 }
 
 .save-status {
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.parameter-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 8px 12px;
+}
+
+.parameter-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.parameter-fields input {
+  min-width: 0;
+  min-height: 40px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--fg);
+  /* 16px or more stops iOS Safari from zooming in on focus. */
+  font-size: 16px;
+}
+
+/* Only once the user has edited the field, not while it is still blank. */
+.parameter-fields input:user-invalid {
+  border-color: var(--danger);
+}
+
+.parameters-hint {
+  margin: 8px 0 0;
   color: var(--muted);
   font-size: 14px;
 }
@@ -726,7 +765,8 @@ button:disabled {
 
 .composer textarea:focus,
 .edit-form textarea:focus,
-.system-prompt textarea:focus {
+.system-prompt textarea:focus,
+.parameter-fields input:focus {
   border-color: var(--accent);
   outline: none;
 }

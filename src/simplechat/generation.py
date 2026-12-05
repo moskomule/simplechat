@@ -13,7 +13,7 @@ from contextlib import aclosing, suppress
 from openai import OpenAIError
 from openai.types.chat import ChatCompletionContentPartParam, ChatCompletionMessageParam
 
-from simplechat.llm import ChatBackend, ChunkKind
+from simplechat.llm import ChatBackend, ChatError, ChunkKind
 from simplechat.store import Conversation, Image, Message
 
 
@@ -120,6 +120,7 @@ class Generations:
                 conversation.model,
                 build_chat_messages(conversation, reply),
                 thinking=conversation.thinking,
+                parameters=conversation.parameters,
             )
             # aclosing: a stopped reply closes the stream, and with it the
             # connection, so Ollama stops generating too.
@@ -131,7 +132,7 @@ class Generations:
                         reply.content += text
                     generation.add(kind, text)
             reply.status = "done"
-        except (OpenAIError, ValueError) as e:
+        except (OpenAIError, ChatError, ValueError) as e:
             reply.status = "error"
             reply.error = str(e)
 

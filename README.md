@@ -43,6 +43,7 @@ One `uv run`, then chat from your laptop, or from your phone on the same Wi-Fi.
 - 🧠 **Thinking models:** pick the thinking level for each chat (off, low, medium, high, as the model allows), and read the model's thoughts in a collapsible section.
 - 🖼️ **Images for vision models:** attach them (on a phone, straight from the camera) or paste them, preview them before sending, and drop them when editing.
 - 🎛️ **Per-chat settings:** model, thinking level, and a system prompt saved with an explicit Save button.
+- 🎚️ **Sampling parameters:** temperature, top-p, top-k, min-p, presence and repeat penalties, seed and context length for each chat. A blank field keeps the model's own value, shown as its placeholder, and new chats start from the last ones you saved.
 - 📱 **Made for phones too:** responsive layout, a slide-in chat list, and the address to open printed at startup.
  
 Conversations live in memory, so they're gone when the server stops. That keeps the app simple, with nothing to set up or clean up.
@@ -75,6 +76,16 @@ uv run simplechat --port 8080
 uv run simplechat --host 127.0.0.1
 ```
 
+### Every sampling parameter
+
+By default simplechat chats through Ollama's OpenAI-compatible API, which takes only temperature, top-p, presence penalty and seed, and silently ignores the rest. To also set top-k, min-p, repeat penalty and context length, chat through Ollama's native API instead:
+
+```sh
+uv run simplechat native
+```
+
+Changing the context length makes Ollama reload the model, and a longer one needs more memory.
+
 ## Keyboard
 
 | Key | Where | Action |
@@ -82,16 +93,18 @@ uv run simplechat --host 127.0.0.1
 | <kbd>Enter</kbd> | Message box | Send (on touch devices, a new line; send with the button) |
 | <kbd>Shift</kbd>+<kbd>Enter</kbd> | Message box | New line |
 | <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Enter</kbd> | System prompt | Save |
+| <kbd>Enter</kbd> | Parameters | Save |
 
 Enter that confirms Japanese or other IME input never sends.
 
 ## Configuration
 
-Environment variables. `--host` and `--port` take precedence over `HOST` and `PORT`.
+Environment variables. `native` or `openai`, `--host` and `--port` on the command line take precedence over `OLLAMA_API`, `HOST` and `PORT`.
 
 | Variable | Default | Description |
 |---|---|---|
-| `OLLAMA_URL` | `http://localhost:11434` | Ollama server **root**, not its `/v1` URL. Chat uses the OpenAI-compatible API under `/v1`; thinking levels, vision support and freeing memory use Ollama's native API at the root |
+| `OLLAMA_URL` | `http://localhost:11434` | Ollama server **root**, not its `/v1` URL. Chat uses the OpenAI-compatible API under `/v1` (or the native `/api/chat`, see `OLLAMA_API`); thinking levels, vision support, model defaults and freeing memory use Ollama's native API at the root |
+| `OLLAMA_API` | `openai` | `native` chats through Ollama's native API, which takes every sampling parameter |
 | `DEFAULT_MODEL` | first model Ollama lists | Model for new chats |
 | `HOST` | `0.0.0.0` | Address to bind; `127.0.0.1` keeps it local |
 | `PORT` | `8000` | Port to listen on |
