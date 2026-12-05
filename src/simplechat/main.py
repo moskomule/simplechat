@@ -1,6 +1,7 @@
 """A ChatGPT-style chat UI for Ollama."""
 
 import argparse
+import dataclasses
 import socket
 from collections.abc import AsyncIterator
 from html import escape
@@ -24,10 +25,17 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from simplechat.config import Settings
+from simplechat.config import APIS, Settings
 from simplechat.generation import Generations
-from simplechat.llm import ChatBackend, LoadedModel, OllamaBackend, UnloadError
+from simplechat.llm import (
+    ChatBackend,
+    LoadedModel,
+    NativeOllamaBackend,
+    OllamaBackend,
+    UnloadError,
+)
 from simplechat.markdown import render_markdown
+from simplechat.parameters import PARAMETERS, parse_form
 from simplechat.store import BusyError, Conversation, Image, Message, Store
 
 BASE_DIR = Path(__file__).parent
@@ -189,6 +197,10 @@ async def show_conversation(
             "models": await backend.list_models(),
             "thinking_options": info.thinking,
             "vision": info.vision,
+            "parameters": backend.parameters,
+            # Parameters this backend cannot send; the panel says how to get them.
+            "native_only": [p for p in PARAMETERS if p not in backend.parameters],
+            "model_defaults": info.defaults,
         },
     )
 
@@ -217,7 +229,8 @@ async def update_settings(
 ) -> HTMLResponse:
     """Save the settings and return the thinking picker, whose levels depend on the model.
 
-    The attach button, shown only for vision models, is swapped in out of band.
+    The attach button, shown only for vision models, and the model's default
+    parameters are swapped in out of band.
     """
     if model:
         conversation.model = model
@@ -228,7 +241,12 @@ async def update_settings(
     return templates.TemplateResponse(
         request,
         "partials/model_controls.html",
-        {"conversation": conversation, "thinking_options": options, "vision": info.vision},
+        {
+            "conversation": conversation,
+            "thinking_options": options,
+            "vision": info.vision,
+            "model_defaults": info.defaults,
+        },
     )
 
 
@@ -269,6 +287,24 @@ async def update_system_prompt(
     "Saved" when the request succeeds.
     """
     conversation.system_prompt = system_prompt
+    return Response(status_code=204)
+
+
+@router.post("/c/{cid}/parameters", status_code=204)
+async def update_parameters(
+    request: Request, conversation: ConversationDep, store: StoreDep, backend: BackendDep
+) -> Response:
+    """Save the sampling parameters; a blank field leaves its parameter to the model.
+
+    New chats start with these too. Nothing is re-rendered, like the system prompt.
+    """
+    # The fields are the backend's parameters, so the form is read as a whole.
+    form = {key: value for key, value in (await request.form()).items() if isinstance(value, str)}
+    try:
+        values = parse_form(backend.parameters, form)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+    store.save_parameters(conversation, values)
     return Response(status_code=204)
 
 
@@ -467,7 +503,8 @@ def create_app(
     settings = settings or Settings.from_env()
     app = FastAPI(title="SimpleChat")
     app.state.settings = settings
-    app.state.backend = backend or OllamaBackend(settings.ollama_url, settings.ollama_api_key)
+    backend_class = NativeOllamaBackend if settings.api == "native" else OllamaBackend
+    app.state.backend = backend or backend_class(settings.ollama_url, settings.ollama_api_key)
     app.state.store = store or Store()
     app.state.generations = Generations()
     app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
@@ -489,6 +526,15 @@ def lan_address() -> str | None:
 def parse_args(settings: Settings, argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="simplechat", description=__doc__)
     parser.add_argument(
+        "api",
+        nargs="?",
+        choices=APIS,
+        default=settings.api,
+        help="Ollama API to chat through: openai (OpenAI-compatible) or native, which also "
+        "takes top-k, min-p, repeat penalty and context length (default: $OLLAMA_API or "
+        "%(default)s)",
+    )
+    parser.add_argument(
         "--host",
         default=settings.host,
         help="address to bind; 127.0.0.1 keeps it local (default: $HOST or %(default)s)",
@@ -503,14 +549,14 @@ def parse_args(settings: Settings, argv: list[str] | None = None) -> argparse.Na
 
 
 def run(argv: list[str] | None = None) -> None:
-    args = parse_args(Settings.from_env(), argv)
+    settings = Settings.from_env()
+    args = parse_args(settings, argv)
+    settings = dataclasses.replace(settings, api=args.api, host=args.host, port=args.port)
     print(f"SimpleChat: http://localhost:{args.port}", flush=True)
     if args.host == "0.0.0.0" and (address := lan_address()):
         print(f"On your local network: http://{address}:{args.port}", flush=True)
-    # A single worker: conversations live in this process's memory.
-    uvicorn.run(
-        "simplechat.main:create_app",
-        factory=True,
-        host=args.host,
-        port=args.port,
-    )
+    if settings.api == "native":
+        print("Chatting through Ollama's native API", flush=True)
+    # The app itself, not an import string: it is built from the settings above,
+    # and there is a single worker because conversations live in this process.
+    uvicorn.run(create_app(settings), host=args.host, port=args.port)

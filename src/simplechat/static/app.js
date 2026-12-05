@@ -247,69 +247,98 @@ function syncBusyState() {
 document.body.addEventListener("htmx:afterSettle", syncBusyState);
 syncBusyState();
 
-// --- system prompt: saved only with the Save button or Ctrl/Cmd+Enter ---
+// --- system prompt and parameters: saved only with their Save buttons ---
 
-// The textarea's defaultValue (its server-rendered text) is the saved prompt, so
-// "unsaved" means the value differs from it. The textarea is never swapped out,
-// which keeps the panel open and the cursor in place.
+// A field's defaultValue (its server-rendered value) is the saved one, so "unsaved"
+// means some field's value differs from it. The fields are never swapped out,
+// which keeps the panels open and the cursor in place.
+
+function trackSaving(form) {
+  const fields = [...form.querySelectorAll("textarea, input")];
+  const save = form.querySelector("button[type=submit]");
+  const status = form.querySelector(".save-status");
+  const unsavedMark = form.closest("details").querySelector(".unsaved-mark");
+  // One save at a time: while one is in flight, Save stays disabled even if the user
+  // keeps editing, so `sent` always belongs to the request that is answering.
+  let saving = false;
+  let sent = [];
+  let statusTimer;
+
+  function showStatus(text, clearAfterMs = 0) {
+    clearTimeout(statusTimer);
+    status.textContent = text;
+    if (clearAfterMs) statusTimer = setTimeout(() => showStatus(""), clearAfterMs);
+  }
+
+  function sync() {
+    const unsaved = fields.some((field) => field.value !== field.defaultValue);
+    save.disabled = saving || !unsaved;
+    unsavedMark.hidden = !unsaved;
+  }
+
+  form.addEventListener("input", () => {
+    showStatus("");
+    sync();
+  });
+
+  form.addEventListener("htmx:beforeRequest", () => {
+    sent = fields.map((field) => field.value);
+    // Disabling a focused button drops focus to <body>, so go back to the fields first.
+    if (document.activeElement === save) fields[0].focus();
+    saving = true;
+    sync();
+  });
+
+  form.addEventListener("htmx:afterRequest", (event) => {
+    saving = false;
+    if (event.detail.successful) {
+      // The user may have kept editing, so the sent values, not the current ones, are saved.
+      fields.forEach((field, i) => (field.defaultValue = sent[i]));
+      if (fields.every((field, i) => field.value === sent[i])) showStatus("Saved", 2000);
+    } else {
+      showStatus("Not saved");
+    }
+    sync();
+  });
+
+  // The browser may restore unsaved values on reload.
+  sync();
+}
 
 const promptForm = document.getElementById("system-prompt-form");
 const promptInput = promptForm.querySelector("textarea");
-const promptSave = promptForm.querySelector("button[type=submit]");
-const promptStatus = promptForm.querySelector(".save-status");
-const promptUnsavedMark = document.querySelector(".system-prompt .unsaved-mark");
-// One save at a time: while one is in flight, Save stays disabled even if the user
-// keeps typing, so `sentPrompt` always belongs to the request that is answering.
-let saving = false;
-let sentPrompt = "";
-let promptStatusTimer;
+trackSaving(promptForm);
 
-function showPromptStatus(text, clearAfterMs = 0) {
-  clearTimeout(promptStatusTimer);
-  promptStatus.textContent = text;
-  if (clearAfterMs) promptStatusTimer = setTimeout(() => showPromptStatus(""), clearAfterMs);
-}
-
-function syncPromptState() {
-  const unsaved = promptInput.value !== promptInput.defaultValue;
-  promptSave.disabled = saving || !unsaved;
-  promptUnsavedMark.hidden = !unsaved;
-}
-
-promptInput.addEventListener("input", () => {
-  showPromptStatus("");
-  syncPromptState();
-});
-
+// Ctrl/Cmd+Enter saves; plain Enter is a new line.
 promptInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
     event.preventDefault();
-    if (!promptSave.disabled) promptForm.requestSubmit();
+    if (!promptForm.querySelector("button[type=submit]").disabled) promptForm.requestSubmit();
   }
 });
 
-promptForm.addEventListener("htmx:beforeRequest", () => {
-  sentPrompt = promptInput.value;
-  // Disabling a focused button drops focus to <body>, so go back to the text first.
-  if (document.activeElement === promptSave) promptInput.focus();
-  saving = true;
-  syncPromptState();
+// Enter in a parameter field saves, as in any form.
+const parametersForm = document.getElementById("parameters-form");
+const parameterFields = [...parametersForm.querySelectorAll("input")];
+trackSaving(parametersForm);
+
+parametersForm.querySelector(".clear-parameters").addEventListener("click", () => {
+  parameterFields.forEach((field) => (field.value = ""));
+  // Setting values from script fires no event, so announce the change.
+  parametersForm.dispatchEvent(new Event("input"));
 });
 
-promptForm.addEventListener("htmx:afterRequest", (event) => {
-  saving = false;
-  if (event.detail.successful) {
-    // The user may have kept typing, so the sent text, not the current one, is saved.
-    promptInput.defaultValue = sentPrompt;
-    if (promptInput.value === sentPrompt) showPromptStatus("Saved", 2000);
-  } else {
-    showPromptStatus("Not saved");
-  }
-  syncPromptState();
-});
+// A blank field leaves its parameter to the model, so the placeholder shows the
+// model's own value. Switching models swaps #model-defaults out of band.
+function showModelDefaults() {
+  const defaults = JSON.parse(document.getElementById("model-defaults").dataset.defaults);
+  parameterFields.forEach((field) => {
+    field.placeholder = field.name in defaults ? `default (${defaults[field.name]})` : "default";
+  });
+}
 
-// The browser may restore unsaved text on reload.
-syncPromptState();
+document.body.addEventListener("htmx:afterSettle", showModelDefaults);
+showModelDefaults();
 
 // --- free memory: the result shows briefly under the top bar ---
 

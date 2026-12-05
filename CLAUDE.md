@@ -7,6 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```sh
 uv run simplechat                       # serve on 0.0.0.0:8000; prints the LAN URL
 uv run simplechat --host 127.0.0.1 --port 8765
+uv run simplechat native                # chat through Ollama's native /api/chat (all parameters)
 uv run pytest                           # all tests
 uv run pytest tests/test_routes.py::test_send_and_stream   # one test
 uv run ruff check --fix
@@ -14,7 +15,7 @@ uv run ruff format
 ```
 
 Needs Python 3.14 (see `.python-version`). A running Ollama is only needed to use the app, not for tests.
-Configuration comes from environment variables in `config.py` (`OLLAMA_URL`, `DEFAULT_MODEL`, `HOST`, `PORT`, …). CLI flags override `HOST` and `PORT`.
+Configuration comes from environment variables in `config.py` (`OLLAMA_URL`, `OLLAMA_API`, `DEFAULT_MODEL`, `HOST`, `PORT`, …). CLI arguments override `OLLAMA_API` (`openai` or `native`), `HOST` and `PORT`.
 
 ## Architecture
 
@@ -37,7 +38,7 @@ Conversations are in-memory `Conversation` objects, so everything is lost on res
 3. `GET /c/{cid}/stream/{mid}` follows the running `Generation`. `follow()` yields batches: first every chunk so far, then whatever arrived since the last batch. Each batch becomes at most one `thinking` event (HTML-escaped text, appended with `beforeend`) and one `content` event, which carries the **whole reply so far rendered as Markdown** and replaces the old one with `innerHTML`, since later text can change how earlier text renders. Between batches the route waits `render_delay()`: at least `RENDER_INTERVAL`, and longer as the reply grows (`RENDER_BUDGET` characters per second), so re-rendering a long reply costs bounded CPU and bytes per second rather than growing with its length. The wait ends as soon as the reply finishes (`Generation.wait_finished()`), so `done` is never held back. Any number of clients (a reconnect, a reload, a second device) can follow the same generation, and the model is called only once.
 4. Only after the generation finishes does the stream send `done`, whose data is the whole re-rendered, finished message. The article is replaced via `sse-swap="done" hx-swap="outerHTML"`, and `sse-close="done"` stops the stream. A reply that already finished gets `done` right away. `done` must never carry a busy message, or the client would reconnect in a loop.
 5. The stream endpoint must always answer 200 and end with `done`. The htmx SSE extension retries forever on error responses.
-6. **Stop** (`POST /c/{cid}/stop` → `Generations.stop()`) cancels the task and keeps the text so far. Cleanup (status, `_running`, `finish()`) lives in the task's done-callback `_finish`, not in a `finally`: a task stopped before it starts never runs its body. Cancelling only stops Ollama if the HTTP stream is closed, so `stream_chat` closes it with `async with stream` and `_run` wraps the chunks in `aclosing()`.
+6. **Stop** (`POST /c/{cid}/stop` → `Generations.stop()`) cancels the task and keeps the text so far. Cleanup (status, `_running`, `finish()`) lives in the task's done-callback `_finish`, not in a `finally`: a task stopped before it starts never runs its body. Cancelling only stops Ollama if the HTTP stream is closed, so both backends' `stream_chat` read the response inside `async with`, and `_run` wraps the chunks in `aclosing()`.
 
 In tests, the `client` fixture keeps one `TestClient` context (and so one event loop) open across requests, so background generations survive between requests. To check streamed chunks, hold the reply with `FakeBackend.released = False` and use `concurrently()`; to pause it partway, set `FakeBackend.stall_after` and later reset it to `None`. `events()` parses a stream body.
 
@@ -61,14 +62,27 @@ Only assistant replies are rendered as Markdown, both on the server: by the `mar
 - `app.js` keeps the selected files in an array and writes them back to the hidden file input with a `DataTransfer`, so the normal htmx submit sends them. The edit form sends a `keep` index per image. Removing an image's element drops that index.
 - `build_chat_messages` sends a message with images as OpenAI content parts: `image_url` parts with `data:` URLs, then a text part. Messages without images keep plain string content.
 
+### Sampling parameters (`parameters.py`)
+
+`PARAMETERS` lists what a chat can set (temperature, top_p, top_k, min_p, presence_penalty, repeat_penalty, seed, num_ctx), each with its Ollama option name, bounds, and whether Ollama's OpenAI-compatible API forwards it (`openai`). Each backend's `parameters` says which ones it sends, and the panel (`partials/parameters.html`) shows only those, with a hint to start with `simplechat native` for the rest.
+- `Conversation.parameters` holds only the values the user set; a missing one is left to the model's Modelfile, or else Ollama's default. Whole-number parameters are stored as `int`, because `/v1` decodes `seed` into a Go `int`.
+- `POST /c/{cid}/parameters` validates every field with `parse_form` (422 and nothing saved on any error), answers 204, and re-renders nothing, like the system prompt. Fields the backend can't send are ignored.
+- `Store.save_parameters()` also remembers them, and `Store.create()` starts new chats with a copy of the last saved ones (in memory only).
+- The fields' placeholders show the model's own values (`ModelInfo.defaults`, parsed from `/api/show`'s `parameters` text). app.js fills them in from `#model-defaults` (`partials/model_defaults.html`). The settings route swaps only that element out of band, so switching models keeps unsaved values in the fields.
+- app.js's `trackSaving()` handles both the system prompt and the parameters: a field's `defaultValue` is its saved value.
+
 ### Ollama backend (`llm.py`)
 
-`ChatBackend` is a Protocol. Routes get it from `app.state` through dependencies, and tests inject `FakeBackend` (`tests/test_routes.py`) or an `httpx2.MockTransport` (`tests/test_llm.py`). `create_app()` is a factory that takes `settings`, `backend` and `store`, and it creates the `Generations` registry. `run()` starts uvicorn with `factory=True`.
+`ChatBackend` is a Protocol. Routes get it from `app.state` through dependencies, and tests inject `FakeBackend` (`tests/test_routes.py`) or an `httpx2.MockTransport` (`tests/test_llm.py`). `create_app()` is a factory that takes `settings`, `backend` and `store`, picks the backend class from `settings.api`, and creates the `Generations` registry. `run()` builds the app from the parsed settings and passes the app object itself to uvicorn.
+
+There are two backends, chosen at launch:
+- `OllamaBackend` (default, `openai`) chats through the OpenAI-compatible API at `{OLLAMA_URL}/v1`. Ollama forwards only temperature, top_p, presence_penalty, frequency_penalty, seed, stop and max_tokens from it, and silently drops any other field, so it sends only `OPENAI_PARAMETERS`.
+- `NativeOllamaBackend` (`native`) subclasses it and only replaces `stream_chat`, which uses the native `POST /api/chat` with every parameter in `options`. It takes the same OpenAI-format messages as `build_chat_messages` builds and converts them (`_native_message`): text parts are joined, and image parts' `data:` URLs become plain base64 in `images`. The reply streams as NDJSON (`message.thinking`, `message.content`). Ollama reports failures as an error status with `{"error": ...}`, or as an `{"error": ...}` line partway, and both, like connection errors, become `ChatError`. Thinking is sent as `think`: `false` for `"none"`, the level name otherwise, and omitted for the model's default.
 
 Ollama specifics that the code depends on:
-- Chat uses the OpenAI-compatible API at `{OLLAMA_URL}/v1`. Thinking levels and capabilities come only from the native `POST /api/show`, which is why the setting is the server root rather than the `/v1` URL. `model_info()` reads both in one call: `capabilities` (e.g. `["completion", "vision", "thinking"]`) gives `ModelInfo.vision`.
-- `/api/show` returns `thinking.values` like `[false, "low", "medium", "high"]`. `false` is mapped to `"none"`, which turns thinking off. The level is sent as `extra_body={"reasoning_effort": ...}`, because level names are model-defined, and it's omitted for the model's default.
-- Thinking text streams in the non-standard `delta.reasoning` field. It is stored in `Message.thinking` and never sent back as history.
+- Thinking levels, capabilities and a model's default parameters come only from the native `POST /api/show`, which is why the setting is the server root rather than the `/v1` URL. `model_info()` reads them in one call: `capabilities` (e.g. `["completion", "vision", "thinking"]`) gives `ModelInfo.vision`, and the `parameters` text (one `name value` per line) gives `ModelInfo.defaults`.
+- `/api/show` returns `thinking.values` like `[false, "low", "medium", "high"]`. `false` is mapped to `"none"`, which turns thinking off. On `/v1`, the level is sent as `extra_body={"reasoning_effort": ...}`, because level names are model-defined, and it's omitted for the model's default.
+- On `/v1`, thinking text streams in the non-standard `delta.reasoning` field. Either way it is stored in `Message.thinking` and never sent back as history.
 - `/v1/models` returns `"data": null` when no model is pulled.
 - "Free memory" (`POST /free-memory` → `unload_models()`) lists loaded models with native `GET /api/ps`, then unloads each with `POST /api/generate {"model": ..., "keep_alive": 0}` (no prompt). That frees weights and KV cache together; Ollama has no way to drop only the KV cache. An idle model is gone from `/api/ps` as soon as that request returns (measured on Ollama 0.34), but one still answering another client stays loaded until its reply ends, so `/api/ps` is read again to report those as pending. These calls use a 30 s timeout, because Ollama can answer slowly while loading a model. The route refuses while any reply is generating, and answers every outcome with a 200 status text, since htmx does not swap error responses. Unloading and starting a generation both await, so they are serialized by `Generations.lock`: every route that calls `Generations.start()` must hold it from its last check through `start()`.
 

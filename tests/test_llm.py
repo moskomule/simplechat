@@ -6,17 +6,34 @@ import httpx2
 import pytest
 
 from simplechat.llm import (
+    ChatError,
+    ChatStream,
     LoadedModel,
     ModelInfo,
+    NativeOllamaBackend,
     OllamaBackend,
     ThinkingOptions,
     UnloadError,
     UnloadResult,
 )
 
+type Handler = Callable[[httpx2.Request], httpx2.Response]
 
-def backend_with(handler: Callable[[httpx2.Request], httpx2.Response]) -> OllamaBackend:
+
+def backend_with(handler: Handler) -> OllamaBackend:
     return OllamaBackend("http://ollama.test", "unused", transport=httpx2.MockTransport(handler))
+
+
+def native_backend_with(handler: Handler) -> NativeOllamaBackend:
+    transport = httpx2.MockTransport(handler)
+    return NativeOllamaBackend("http://ollama.test", "unused", transport=transport)
+
+
+def collect(chunks: ChatStream) -> list[tuple[str, str]]:
+    async def read() -> list[tuple[str, str]]:
+        return [chunk async for chunk in chunks]
+
+    return asyncio.run(read())
 
 
 def backend_returning(body: dict[str, object]) -> OllamaBackend:
@@ -78,6 +95,31 @@ def test_model_info_for_text_only_model() -> None:
 def test_model_info_for_vision_model_without_thinking() -> None:
     backend = backend_returning({"capabilities": ["completion", "vision"]})
     assert asyncio.run(backend.model_info("m")) == ModelInfo(thinking=None, vision=True)
+
+
+def test_model_info_reads_the_default_parameters() -> None:
+    backend = backend_returning(
+        {
+            "capabilities": ["completion"],
+            # Shaped like Ollama 0.40's /api/show; stop and num_keep can't be set in a chat.
+            "parameters": "temperature                    1\n"
+            "top_k                          20\n"
+            "top_p                          0.95\n"
+            'stop                           "<|im_end|>"\n'
+            'stop                           "<|endoftext|>"\n'
+            "num_keep                       5",
+        }
+    )
+    assert asyncio.run(backend.model_info("m")).defaults == {
+        "temperature": "1",
+        "top_k": "20",
+        "top_p": "0.95",
+    }
+
+
+def test_model_info_without_default_parameters() -> None:
+    backend = backend_returning({"capabilities": ["completion"]})
+    assert asyncio.run(backend.model_info("m")).defaults == {}
 
 
 def test_empty_model_info_when_ollama_errors() -> None:
@@ -146,6 +188,151 @@ def test_stream_chat_default_thinking_sends_no_effort() -> None:
     assert "reasoning_effort" not in requests[0]
 
 
+def test_stream_chat_sends_only_what_the_openai_api_takes() -> None:
+    requests: list[dict[str, object]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        return httpx2.Response(
+            200, content=sse({"content": "hi"}), headers={"content-type": "text/event-stream"}
+        )
+
+    parameters = {"temperature": 0.7, "top_p": 0.9, "presence_penalty": -0.5, "seed": 42}
+    # Ollama's OpenAI-compatible API would drop these, so they are not sent.
+    native_only = {"top_k": 20, "min_p": 0.05, "repeat_penalty": 1.1, "num_ctx": 8192}
+    collect(backend_with(handler).stream_chat("m", [], parameters=parameters | native_only))
+    sent = {name: requests[0][name] for name in parameters | native_only if name in requests[0]}
+    assert sent == parameters
+
+
+def test_stream_chat_without_parameters_leaves_them_to_the_model() -> None:
+    requests: list[dict[str, object]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        return httpx2.Response(
+            200, content=sse({"content": "hi"}), headers={"content-type": "text/event-stream"}
+        )
+
+    collect(backend_with(handler).stream_chat("m", []))
+    assert set(requests[0]) == {"model", "messages", "stream"}
+
+
+def ndjson(*chunks: dict[str, object]) -> bytes:
+    """A native /api/chat stream: one JSON object per line."""
+    return "".join(json.dumps(chunk) + "\n" for chunk in chunks).encode()
+
+
+def chat_chunk(content: str = "", thinking: str = "", done: bool = False) -> dict[str, object]:
+    message = {"role": "assistant", "content": content}
+    if thinking:
+        message["thinking"] = thinking
+    return {"model": "m", "message": message, "done": done}
+
+
+def test_native_stream_chat_sends_options_and_splits_thinking() -> None:
+    requests: list[tuple[str, dict[str, object]]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append((request.url.path, json.loads(request.content)))
+        body = ndjson(
+            chat_chunk(thinking="Let me think"),
+            chat_chunk(thinking="..."),
+            chat_chunk(content="391"),
+            chat_chunk(done=True) | {"done_reason": "stop"},
+        )
+        return httpx2.Response(200, content=body, headers={"content-type": "application/x-ndjson"})
+
+    messages = [
+        {"role": "system", "content": "Be brief."},
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0K"}},
+                {"type": "text", "text": "17 * 23?"},
+            ],
+        },
+        {"role": "assistant", "content": "391"},
+    ]
+    parameters = {"temperature": 0.7, "top_k": 20, "min_p": 0.05, "num_ctx": 8192}
+    chunks = native_backend_with(handler).stream_chat(
+        "m", messages, thinking="low", parameters=parameters
+    )
+
+    assert collect(chunks) == [
+        ("thinking", "Let me think"),
+        ("thinking", "..."),
+        ("content", "391"),
+    ]
+    assert requests == [
+        (
+            "/api/chat",
+            {
+                "model": "m",
+                # Image parts become the native `images`, as plain base64.
+                "messages": [
+                    {"role": "system", "content": "Be brief."},
+                    {"role": "user", "content": "17 * 23?", "images": ["iVBORw0K"]},
+                    {"role": "assistant", "content": "391"},
+                ],
+                "stream": True,
+                "options": parameters,
+                "think": "low",
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("thinking", "sent"),
+    # The model's default is left to Ollama by not sending `think` at all.
+    [("none", {"think": False}), ("xhigh", {"think": "xhigh"}), ("", {})],
+    ids=["off", "level", "default"],
+)
+def test_native_stream_chat_thinking(thinking: str, sent: dict[str, object]) -> None:
+    requests: list[dict[str, object]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        return httpx2.Response(200, content=ndjson(chat_chunk("hi", done=True)))
+
+    collect(native_backend_with(handler).stream_chat("m", [], thinking=thinking))
+    assert {key: value for key, value in requests[0].items() if key == "think"} == sent
+
+
+def test_native_stream_chat_reports_ollama_errors() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(404, json={"error": "model 'm' not found"})
+
+    # Ollama's own words, without the status code around them.
+    with pytest.raises(ChatError, match=r"^model 'm' not found$"):
+        collect(native_backend_with(handler).stream_chat("m", []))
+
+
+def test_native_stream_chat_reports_an_error_partway() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = ndjson(chat_chunk("Hel"), {"error": "an error was encountered while running"})
+        return httpx2.Response(200, content=body)
+
+    received: list[tuple[str, str]] = []
+
+    async def read() -> None:
+        async for chunk in native_backend_with(handler).stream_chat("m", []):
+            received.append(chunk)
+
+    with pytest.raises(ChatError, match="while running"):
+        asyncio.run(read())
+    assert received == [("content", "Hel")]
+
+
+def test_native_stream_chat_reports_an_unreachable_ollama() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("refused", request=request)
+
+    with pytest.raises(ChatError, match="Could not reach Ollama"):
+        collect(native_backend_with(handler).stream_chat("m", []))
+
+
 class EndlessStream(httpx2.AsyncByteStream):
     """A response body that sends its events, then hangs like a model still generating."""
 
@@ -177,6 +364,19 @@ def test_stopping_a_stream_closes_the_connection() -> None:
         await chunks.aclose()
         # Checked here, not after asyncio.run(): its shutdown closes leftover
         # generators anyway, which would hide a connection left open.
+        return first, body.closed
+
+    assert asyncio.run(read_one_then_stop()) == (("content", "one"), True)
+
+
+def test_stopping_a_native_stream_closes_the_connection() -> None:
+    body = EndlessStream(ndjson(chat_chunk("one")))
+    backend = native_backend_with(lambda request: httpx2.Response(200, stream=body))
+
+    async def read_one_then_stop() -> tuple[tuple[str, str], bool]:
+        chunks = backend.stream_chat("m", [])
+        first = await anext(chunks)
+        await chunks.aclose()
         return first, body.closed
 
     assert asyncio.run(read_one_then_stop()) == (("content", "one"), True)

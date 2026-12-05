@@ -12,6 +12,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
+from simplechat.parameters import ParameterValues
+
 type Role = Literal["root", "user", "assistant"]
 type Status = Literal["pending", "streaming", "done", "error"]
 
@@ -59,6 +61,8 @@ class Conversation:
     system_prompt: str = ""
     # A level from the model's thinking options; empty means the model's default.
     thinking: str = ""
+    # Sampling parameters the user set; any other is left to the model.
+    parameters: ParameterValues = field(default_factory=dict)
     title: str = DEFAULT_TITLE
     id: str = field(default_factory=new_id)
     updated_at: float = field(default_factory=time.time)
@@ -177,11 +181,18 @@ def _make_title(content: str) -> str:
 class Store:
     def __init__(self) -> None:
         self._conversations: dict[str, Conversation] = {}
+        # The parameters saved last, in any chat; new chats start with them.
+        self._last_parameters: ParameterValues = {}
 
     def create(self, model: str) -> Conversation:
-        conversation = Conversation(model=model)
+        conversation = Conversation(model=model, parameters=dict(self._last_parameters))
         self._conversations[conversation.id] = conversation
         return conversation
+
+    def save_parameters(self, conversation: Conversation, values: ParameterValues) -> None:
+        """Set a chat's sampling parameters, and start new chats with them too."""
+        conversation.parameters = values
+        self._last_parameters = dict(values)
 
     def get(self, conversation_id: str) -> Conversation | None:
         return self._conversations.get(conversation_id)

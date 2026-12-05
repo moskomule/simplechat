@@ -1,0 +1,7 @@
+{#
+  The parameter values the model's Modelfile sets, which app.js shows as the
+  parameter fields' placeholders. When the model changes, only this element is
+  swapped out of band, so the fields keep any unsaved values. The single quotes
+  matter: tojson leaves double quotes as they are.
+#}
+<div id="model-defaults" hidden data-defaults='{{ model_defaults | tojson }}'{% if oob %} hx-swap-oob="true"{% endif %}></div>

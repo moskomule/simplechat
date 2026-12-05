@@ -1,7 +1,8 @@
 import asyncio
+import json
 import re
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -21,6 +22,7 @@ from simplechat.llm import (
     UnloadResult,
 )
 from simplechat.main import RENDER_BUDGET, RENDER_INTERVAL, create_app, render_delay
+from simplechat.parameters import OPENAI_PARAMETERS, PARAMETERS
 from simplechat.store import Conversation, Image, Store
 
 SETTINGS = Settings(
@@ -31,11 +33,15 @@ SETTINGS = Settings(
     port=8000,
 )
 
-# llama3 cannot think or read images; qwen3 can do both.
+# llama3 cannot think or read images and sets no parameters; qwen3 can do both and sets some.
 QWEN_THINKING = ThinkingOptions(levels=["none", "low", "high"], default="high")
+QWEN_DEFAULTS = {"temperature": "0.6", "top_k": "20"}
 
 
 class FakeBackend:
+    # Like the default, OpenAI-compatible backend; set to PARAMETERS for the native one.
+    parameters = OPENAI_PARAMETERS
+
     def __init__(
         self, chunks: list[tuple[ChunkKind, str]] | None = None, fail: bool = False
     ) -> None:
@@ -52,6 +58,8 @@ class FakeBackend:
         self.stall_after: int | None = None
         self.stream_closed = False
         self.calls: list[tuple[str, list[ChatCompletionMessageParam], str]] = []
+        # The sampling parameters sent with each call.
+        self.sent_parameters: list[dict[str, int | float]] = []
         # Models "in memory" for unload_models. Busy ones (answering another client)
         # stay loaded; set unload_fails to simulate Ollama being down.
         self.loaded: list[LoadedModel] = []
@@ -64,7 +72,9 @@ class FakeBackend:
         return ["llama3", "qwen3"]
 
     async def model_info(self, model: str) -> ModelInfo:
-        return ModelInfo(thinking=QWEN_THINKING, vision=True) if model == "qwen3" else ModelInfo()
+        if model == "qwen3":
+            return ModelInfo(thinking=QWEN_THINKING, vision=True, defaults=QWEN_DEFAULTS)
+        return ModelInfo()
 
     async def unload_models(self) -> UnloadResult:
         if self.unload_fails:
@@ -79,9 +89,14 @@ class FakeBackend:
         return result
 
     async def stream_chat(
-        self, model: str, messages: list[ChatCompletionMessageParam], thinking: str = ""
+        self,
+        model: str,
+        messages: list[ChatCompletionMessageParam],
+        thinking: str = "",
+        parameters: Mapping[str, int | float] | None = None,
     ) -> ChatStream:
         self.calls.append((model, messages, thinking))
+        self.sent_parameters.append(dict(parameters or {}))
         if self.fail:
             raise APIConnectionError(request=None)  # type: ignore[arg-type]
         try:
@@ -772,6 +787,128 @@ def test_system_prompt_has_its_own_form(client: TestClient, conversation: Conver
     assert f'hx-post="/c/{conversation.id}/system-prompt"' in prompt_form[0]
     assert ">Be brief.</textarea>" in prompt_form[0]
     assert '<button class="action primary" type="submit" disabled>Save</button>' in prompt_form[0]
+
+
+def parameters_form(html: str) -> str:
+    form = re.search(r'<form class="parameters-form".*?</form>', html, re.S)
+    assert form is not None
+    return form[0]
+
+
+def model_defaults(html: str) -> dict[str, str]:
+    element = re.search(r"<div id=\"model-defaults\" hidden data-defaults='([^']*)'", html)
+    assert element is not None
+    return json.loads(element[1])
+
+
+def test_parameters_panel_lists_what_the_backend_sends(
+    client: TestClient, conversation: Conversation, backend: FakeBackend
+) -> None:
+    form = parameters_form(client.get(f"/c/{conversation.id}").text)
+    assert re.findall(r'name="(\w+)"', form) == [p.name for p in OPENAI_PARAMETERS]
+    assert 'name="top_p" value="" step="any" min="0" max="1" placeholder="default">' in form
+    assert 'name="seed" value="" step="1" min="0" max="2147483647" placeholder="default">' in form
+    # The rest need Ollama's native API, and the panel says how to get it.
+    assert "To also set top-k, min-p, repeat penalty, context length" in form
+    assert "<code>simplechat native</code>" in form
+
+    backend.parameters = PARAMETERS
+    form = parameters_form(client.get(f"/c/{conversation.id}").text)
+    assert re.findall(r'name="(\w+)"', form) == [p.name for p in PARAMETERS]
+    assert "simplechat native" not in form
+    # Saved with its own Save button, like the system prompt.
+    assert f'hx-post="/c/{conversation.id}/parameters"' in form
+    assert '<button class="action primary" type="submit" disabled>Save</button>' in form
+
+
+def test_save_parameters(
+    client: TestClient, conversation: Conversation, backend: FakeBackend
+) -> None:
+    backend.parameters = PARAMETERS
+    response = client.post(
+        f"/c/{conversation.id}/parameters",
+        data={"temperature": "0.7", "top_k": "20", "seed": "42.0", "min_p": " ", "nope": "1"},
+    )
+    assert response.status_code == 204
+    # Blank and unknown fields are left out; whole-number parameters are ints.
+    assert conversation.parameters == {"temperature": 0.7, "top_k": 20, "seed": 42}
+    assert type(conversation.parameters["seed"]) is int
+
+    client.post(f"/c/{conversation.id}/messages", data={"content": "Hi"})
+    stream(client, conversation, conversation.active_path()[1].id)
+    assert backend.sent_parameters == [{"temperature": 0.7, "top_k": 20, "seed": 42}]
+
+    form = parameters_form(client.get(f"/c/{conversation.id}").text)
+    assert 'name="temperature" value="0.7"' in form
+    assert 'name="seed" value="42"' in form
+    assert 'name="min_p" value=""' in form
+
+
+def test_parameters_the_backend_cannot_send_are_ignored(
+    client: TestClient, conversation: Conversation
+) -> None:
+    client.post(f"/c/{conversation.id}/parameters", data={"temperature": "1", "top_k": "20"})
+    assert conversation.parameters == {"temperature": 1.0}
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("temperature", "hot", "Temperature must be a number"),
+        ("temperature", "-0.1", "Temperature must be at least 0"),
+        ("temperature", "inf", "Temperature must be at least 0"),
+        ("top_p", "1.5", "Top-p must be between 0 and 1"),
+        ("top_k", "2.5", "Top-k must be a whole number"),
+        ("seed", "1e10", "Seed must be between 0 and 2147483647"),
+    ],
+)
+def test_invalid_parameters_are_rejected(
+    client: TestClient,
+    conversation: Conversation,
+    backend: FakeBackend,
+    field: str,
+    value: str,
+    message: str,
+) -> None:
+    backend.parameters = PARAMETERS
+    conversation.parameters = {"temperature": 0.5}
+    response = client.post(f"/c/{conversation.id}/parameters", data={"min_p": "0.1", field: value})
+    assert response.status_code == 422
+    assert message in response.text
+    # Nothing is saved, not even the valid fields.
+    assert conversation.parameters == {"temperature": 0.5}
+
+
+def test_new_chats_start_with_the_last_saved_parameters(
+    client: TestClient, conversation: Conversation, store: Store
+) -> None:
+    client.post(f"/c/{conversation.id}/parameters", data={"temperature": "0.3"})
+    client.post("/c")
+    second = store.recent()[0]
+    assert second.id != conversation.id
+    assert second.parameters == {"temperature": 0.3}
+
+    # Each chat keeps its own parameters, and going back to defaults is remembered too.
+    client.post(f"/c/{second.id}/parameters", data={"temperature": ""})
+    assert second.parameters == {}
+    assert conversation.parameters == {"temperature": 0.3}
+    client.post("/c")
+    assert store.recent()[0].parameters == {}
+
+
+def test_model_defaults_follow_the_model(client: TestClient, conversation: Conversation) -> None:
+    client.post(f"/c/{conversation.id}/parameters", data={"temperature": "0.5"})
+    assert model_defaults(client.get(f"/c/{conversation.id}").text) == {}
+
+    response = client.post(f"/c/{conversation.id}/settings", data={"model": "qwen3"})
+    assert model_defaults(response.text) == QWEN_DEFAULTS
+    # Only the defaults are swapped, out of band, so unsaved values in the fields stay.
+    assert re.search(r'<div id="model-defaults"[^>]*hx-swap-oob="true"', response.text)
+    assert 'name="temperature"' not in response.text
+    assert conversation.parameters == {"temperature": 0.5}
+
+    page = client.get(f"/c/{conversation.id}").text
+    assert model_defaults(page) == QWEN_DEFAULTS
 
 
 def test_page_has_free_memory_button(client: TestClient, conversation: Conversation) -> None:

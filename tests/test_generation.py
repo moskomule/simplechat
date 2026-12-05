@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Mapping
 
 from openai.types.chat import ChatCompletionMessageParam
 
@@ -12,7 +13,11 @@ class RecordingBackend:
         self.calls = 0
 
     async def stream_chat(
-        self, model: str, messages: list[ChatCompletionMessageParam], thinking: str = ""
+        self,
+        model: str,
+        messages: list[ChatCompletionMessageParam],
+        thinking: str = "",
+        parameters: Mapping[str, int | float] | None = None,
     ) -> ChatStream:
         self.calls += 1
         yield "content", "never reached"
